@@ -76,3 +76,15 @@ jobs:
           name: PDBHeaderGenerator-windows-x64
           path: artifact/
           if-no-files-found: error
+
+      - name: Download the uploaded artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: PDBHeaderGenerator-windows-x64
+          path: downloaded-artifact
+
+      - name: Verify the uploaded executable
+        run: |
+          $built = Get-FileHash -LiteralPath build/Release/PDBHeaderGenerator.exe
+          $downloaded = Get-FileHash -LiteralPath downloaded-artifact/PDBHeaderGenerator.exe
+          if ($built.Hash -ne $downloaded.Hash) { throw 'Uploaded executable differs from the build output.' }
