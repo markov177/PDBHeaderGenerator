@@ -17,7 +17,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Prepare build dependencies
         run: |
@@ -44,9 +44,20 @@ jobs:
 
       - name: Build x64 Release
         run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          cmake -S . -B build -G 'Visual Studio 17 2022' -A x64 -DCMAKE_SYSTEM_PROCESSOR=AMD64
-          cmake --build build --config Release --parallel 2
+          function Invoke-CMake {
+            cmake @args 2>&1 | Tee-Object -Variable output
+            $code = $LASTEXITCODE
+            if ($code -ne 0) {
+              $output | Select-String 'error [A-Z]+[0-9]+|CMake Error|cannot find|not found' |
+                Select-Object -First 15 | ForEach-Object {
+                  $message = $_.Line.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+                  Write-Host "::error::$message"
+                }
+              throw "CMake exited with code $code."
+            }
+          }
+          Invoke-CMake -S . -B build -G 'Visual Studio 17 2022' -A x64 -DCMAKE_SYSTEM_PROCESSOR=AMD64
+          Invoke-CMake --build build --config Release --parallel 2
 
       - name: Stage and smoke-test the executable
         run: |
@@ -60,7 +71,7 @@ jobs:
           exit 0
 
       - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: PDBHeaderGenerator-windows-x64
           path: artifact/
