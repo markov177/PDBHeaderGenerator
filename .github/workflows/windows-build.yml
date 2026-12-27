@@ -27,7 +27,7 @@ jobs:
           if (-not $vs) { throw 'Visual Studio 2022 with MSVC and ATL was not found.' }
 
           $dia = Join-Path $vs 'DIA SDK'
-          $sdkFiles = @('include/dia2.h', 'lib/amd64/diaguids.lib', 'bin/amd64/msdia140.dll')
+          $sdkFiles = @('include/dia2.h', 'include/cvconst.h', 'lib/amd64/diaguids.lib', 'bin/amd64/msdia140.dll')
           foreach ($file in $sdkFiles) {
             $source = Join-Path $dia $file
             if (-not (Test-Path $source -PathType Leaf)) { throw "Missing DIA SDK file: $source" }
@@ -49,7 +49,7 @@ jobs:
             $code = $LASTEXITCODE
             if ($code -ne 0) {
               $output | Select-String 'error [A-Z]+[0-9]+|CMake Error|cannot find|not found' |
-                Select-Object -First 15 | ForEach-Object {
+                Select-Object -Unique -First 15 | ForEach-Object {
                   $message = $_.Line.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
                   Write-Host "::error::$message"
                 }
