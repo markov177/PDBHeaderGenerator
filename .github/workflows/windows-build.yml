@@ -1,0 +1,113 @@
+name: Windows build
+
+on:
+  push:
+    branches: [master, ci/windows-build]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Prepare build dependencies
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.ATL -property installationPath
+          if (-not $vs) { throw 'Visual Studio 2022 with MSVC and ATL was not found.' }
+
+          $dia = Join-Path $vs 'DIA SDK'
+          $sdkFiles = @('include/dia2.h', 'include/cvconst.h', 'lib/amd64/diaguids.lib', 'bin/amd64/msdia140.dll')
+          foreach ($file in $sdkFiles) {
+            $source = Join-Path $dia $file
+            if (-not (Test-Path $source -PathType Leaf)) { throw "Missing DIA SDK file: $source" }
+            $destination = Join-Path 'dependencies/DIA_SDK' $file
+            New-Item -ItemType Directory -Path (Split-Path $destination) -Force | Out-Null
+            Copy-Item -LiteralPath $source -Destination $destination
+          }
+
+          git clone --depth 1 --branch v3.12.0 https://github.com/nlohmann/json.git dependencies/nlohmann-json
+          $jsonCommit = git -C dependencies/nlohmann-json rev-parse HEAD
+          if ($jsonCommit -ne '55f93686c01528224f448c19128836e7df245f72') {
+            throw "Unexpected nlohmann/json commit: $jsonCommit"
+          }
+
+      - name: Build x64 Release
+        run: |
+          function Invoke-CMake {
+            cmake @args 2>&1 | Tee-Object -Variable output
+            $code = $LASTEXITCODE
+            if ($code -ne 0) {
+              $output | Select-String 'error [A-Z]+[0-9]+|CMake Error|cannot find|not found' |
+                Select-Object -Unique -First 15 | ForEach-Object {
+                  $message = $_.Line.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+                  Write-Host "::error::$message"
+                }
+              throw "CMake exited with code $code."
+            }
+          }
+          # Keep assertions enabled because some of them perform DIA calls.
+          Invoke-CMake -S . -B build -G 'Visual Studio 17 2022' -A x64 -DCMAKE_SYSTEM_PROCESSOR=AMD64 '-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Ob2'
+          Invoke-CMake --build build --config Release --parallel 2
+
+      - name: Stage and smoke-test the executable
+        run: |
+          New-Item -ItemType Directory -Path artifact | Out-Null
+          Copy-Item -LiteralPath build/Release/PDBHeaderGenerator.exe, dependencies/DIA_SDK/bin/amd64/msdia140.dll -Destination artifact
+          Copy-Item -Recurse -LiteralPath resources -Destination artifact
+
+          # Argument validation is reached only after DIA initialization succeeds.
+          & ./artifact/PDBHeaderGenerator.exe
+          if ($LASTEXITCODE -ne 2) { throw "Expected usage exit code 2, got $LASTEXITCODE." }
+          exit 0
+
+      - name: Generate headers from a test executable and PDB
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+
+          New-Item -ItemType Directory -Path smoke | Out-Null
+          cl /nologo /Z7 /GS- /Fosmoke/pdb-smoke.obj /Fesmoke/pdb-smoke.exe .github/fixtures/pdb-smoke.cpp /link /DEBUG:FULL /PDB:smoke/pdb-smoke.pdb /ENTRY:main /SUBSYSTEM:CONSOLE /NODEFAULTLIB
+          if (-not (Test-Path smoke/pdb-smoke.pdb -PathType Leaf)) { throw 'Missing test PDB.' }
+
+          $PSNativeCommandUseErrorActionPreference = $false
+          $output = & ./artifact/PDBHeaderGenerator.exe smoke/pdb-smoke.exe artifact/resources/config-minimal.json smoke/generated 2>&1
+          $generatorExit = $LASTEXITCODE
+          $output | Write-Host
+          $headers = Get-ChildItem smoke/generated -Recurse -Filter '*.h' -ErrorAction SilentlyContinue
+          if ($generatorExit -ne 0 -or -not ($headers | Select-String -Pattern '\bSmokeSum\b')) {
+            $output | Select-Object -Last 10 | ForEach-Object { Write-Host "::error::$_" }
+            throw "Header generation failed or omitted SmokeSum (exit $generatorExit)."
+          }
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: PDBHeaderGenerator-windows-x64
+          path: artifact/
+          if-no-files-found: error
+
+      - name: Download the uploaded artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: PDBHeaderGenerator-windows-x64
+          path: downloaded-artifact
+
+      - name: Verify the uploaded executable
+        run: |
+          $built = Get-FileHash -LiteralPath build/Release/PDBHeaderGenerator.exe
+          $downloaded = Get-FileHash -LiteralPath downloaded-artifact/PDBHeaderGenerator.exe
+          if ($built.Hash -ne $downloaded.Hash) { throw 'Uploaded executable differs from the build output.' }
