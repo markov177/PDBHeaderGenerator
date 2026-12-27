@@ -71,6 +71,28 @@ jobs:
           if ($LASTEXITCODE -ne 2) { throw "Expected usage exit code 2, got $LASTEXITCODE." }
           exit 0
 
+      - name: Generate headers from a test executable and PDB
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+
+          New-Item -ItemType Directory -Path smoke | Out-Null
+          cl /nologo /Z7 /GS- /Fosmoke/pdb-smoke.obj /Fesmoke/pdb-smoke.exe .github/fixtures/pdb-smoke.cpp /link /DEBUG:FULL /PDB:smoke/pdb-smoke.pdb /ENTRY:main /SUBSYSTEM:CONSOLE /NODEFAULTLIB
+          if (-not (Test-Path smoke/pdb-smoke.pdb -PathType Leaf)) { throw 'Missing test PDB.' }
+
+          $PSNativeCommandUseErrorActionPreference = $false
+          $output = & ./artifact/PDBHeaderGenerator.exe smoke/pdb-smoke.exe artifact/resources/config-minimal.json smoke/generated 2>&1
+          $generatorExit = $LASTEXITCODE
+          $output | Write-Host
+          $headers = Get-ChildItem smoke/generated -Recurse -Filter '*.h' -ErrorAction SilentlyContinue
+          if ($generatorExit -ne 0 -or -not ($headers | Select-String -Pattern '\bSmokeSum\b')) {
+            $output | Select-Object -Last 10 | ForEach-Object { Write-Host "::error::$_" }
+            throw "Header generation failed or omitted SmokeSum (exit $generatorExit)."
+          }
+
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v6
         with:
