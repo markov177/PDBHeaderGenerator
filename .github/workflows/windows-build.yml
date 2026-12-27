@@ -56,7 +56,8 @@ jobs:
               throw "CMake exited with code $code."
             }
           }
-          Invoke-CMake -S . -B build -G 'Visual Studio 17 2022' -A x64 -DCMAKE_SYSTEM_PROCESSOR=AMD64
+          # Keep assertions enabled because some of them perform DIA calls.
+          Invoke-CMake -S . -B build -G 'Visual Studio 17 2022' -A x64 -DCMAKE_SYSTEM_PROCESSOR=AMD64 '-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Ob2'
           Invoke-CMake --build build --config Release --parallel 2
 
       - name: Stage and smoke-test the executable
