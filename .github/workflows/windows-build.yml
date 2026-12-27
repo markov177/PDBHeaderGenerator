@@ -1,0 +1,67 @@
+name: Windows build
+
+on:
+  push:
+    branches: [master, ci/windows-build]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare build dependencies
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.ATL -property installationPath
+          if (-not $vs) { throw 'Visual Studio 2022 with MSVC and ATL was not found.' }
+
+          $dia = Join-Path $vs 'DIA SDK'
+          $sdkFiles = @('include/dia2.h', 'lib/amd64/diaguids.lib', 'bin/amd64/msdia140.dll')
+          foreach ($file in $sdkFiles) {
+            $source = Join-Path $dia $file
+            if (-not (Test-Path $source -PathType Leaf)) { throw "Missing DIA SDK file: $source" }
+            $destination = Join-Path 'dependencies/DIA_SDK' $file
+            New-Item -ItemType Directory -Path (Split-Path $destination) -Force | Out-Null
+            Copy-Item -LiteralPath $source -Destination $destination
+          }
+
+          git clone --depth 1 --branch v3.12.0 https://github.com/nlohmann/json.git dependencies/nlohmann-json
+          $jsonCommit = git -C dependencies/nlohmann-json rev-parse HEAD
+          if ($jsonCommit -ne '55f93686c01528224f448c19128836e7df245f72') {
+            throw "Unexpected nlohmann/json commit: $jsonCommit"
+          }
+
+      - name: Build x64 Release
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S . -B build -G 'Visual Studio 17 2022' -A x64 -DCMAKE_SYSTEM_PROCESSOR=AMD64
+          cmake --build build --config Release --parallel 2
+
+      - name: Stage and smoke-test the executable
+        run: |
+          New-Item -ItemType Directory -Path artifact | Out-Null
+          Copy-Item -LiteralPath build/Release/PDBHeaderGenerator.exe, dependencies/DIA_SDK/bin/amd64/msdia140.dll -Destination artifact
+          Copy-Item -Recurse -LiteralPath resources -Destination artifact
+
+          # Argument validation is reached only after DIA initialization succeeds.
+          & ./artifact/PDBHeaderGenerator.exe
+          if ($LASTEXITCODE -ne 2) { throw "Expected usage exit code 2, got $LASTEXITCODE." }
+          exit 0
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PDBHeaderGenerator-windows-x64
+          path: artifact/
+          if-no-files-found: error
